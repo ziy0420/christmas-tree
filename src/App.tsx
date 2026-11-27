@@ -1,5 +1,7 @@
 import { useState, useMemo, useRef, useEffect, Suspense } from 'react';
+import type { ComponentRef } from 'react';
 import { Canvas, useFrame, extend } from '@react-three/fiber';
+import type { MaterialNode } from '@react-three/fiber';
 import {
   OrbitControls,
   Environment,
@@ -79,6 +81,14 @@ const FoliageMaterial = shaderMaterial(
 );
 extend({ FoliageMaterial });
 
+type FoliageShaderMaterial = THREE.ShaderMaterial & { uTime: number; uProgress: number };
+
+declare module '@react-three/fiber' {
+  interface ThreeElements {
+    foliageMaterial: MaterialNode<FoliageShaderMaterial, typeof FoliageMaterial>;
+  }
+}
+
 // --- Helper: Tree Shape ---
 const getTreePosition = () => {
   const h = CONFIG.tree.height; const rBase = CONFIG.tree.radius;
@@ -90,7 +100,7 @@ const getTreePosition = () => {
 
 // --- Component: Foliage ---
 const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const materialRef = useRef<any>(null);
+  const materialRef = useRef<FoliageShaderMaterial>(null);
   const { positions, targetPositions, randoms } = useMemo(() => {
     const count = CONFIG.counts.foliage;
     const positions = new Float32Array(count * 3); const targetPositions = new Float32Array(count * 3); const randoms = new Float32Array(count);
@@ -117,7 +127,6 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
         <bufferAttribute attach="attributes-aTargetPos" args={[targetPositions, 3]} />
         <bufferAttribute attach="attributes-aRandom" args={[randoms, 1]} />
       </bufferGeometry>
-      {/* @ts-ignore */}
       <foliageMaterial ref={materialRef} transparent depthWrite={false} blending={THREE.AdditiveBlending} />
     </points>
   );
@@ -262,7 +271,7 @@ const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       const rotationSpeed = { x: (Math.random()-0.5)*2.0, y: (Math.random()-0.5)*2.0, z: (Math.random()-0.5)*2.0 };
       return { type, chaosPos, targetPos, color, scale, currentPos: chaosPos.clone(), chaosRotation: new THREE.Euler(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI), rotationSpeed };
     });
-  }, [boxGeometry, sphereGeometry, caneGeometry]);
+  }, [count]);
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
@@ -304,7 +313,7 @@ const FairyLights = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
       const speed = 2 + Math.random() * 3;
       return { chaosPos, targetPos, color, speed, currentPos: chaosPos.clone(), timeOffset: Math.random() * 100 };
     });
-  }, []);
+  }, [count]);
 
   useFrame((stateObj, delta) => {
     if (!groupRef.current) return;
@@ -340,7 +349,8 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
     for (let i = 0; i < points * 2; i++) {
       const radius = i % 2 === 0 ? outerRadius : innerRadius;
       const angle = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
-      i === 0 ? shape.moveTo(radius*Math.cos(angle), radius*Math.sin(angle)) : shape.lineTo(radius*Math.cos(angle), radius*Math.sin(angle));
+      if (i === 0) shape.moveTo(radius*Math.cos(angle), radius*Math.sin(angle));
+      else shape.lineTo(radius*Math.cos(angle), radius*Math.sin(angle));
     }
     shape.closePath();
     return shape;
@@ -381,7 +391,7 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 
 // --- Main Scene Experience ---
 const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
-  const controlsRef = useRef<any>(null);
+  const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   useFrame(() => {
     if (controlsRef.current) {
       controlsRef.current.setAzimuthalAngle(controlsRef.current.getAzimuthalAngle() + rotationSpeed);
@@ -396,7 +406,9 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 
       <color attach="background" args={['#000300']} />
       <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
-      <Environment preset="night" background={false} />
+      <Suspense fallback={null}>
+        <Environment files="/environment/dikhololo_night_1k.hdr" background={false} />
+      </Suspense>
 
       <ambientLight intensity={0.4} color="#003311" />
       <pointLight position={[30, 30, 30]} intensity={100} color={CONFIG.colors.warmLight} />
@@ -423,50 +435,84 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 };
 
 // --- Gesture Controller ---
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
+type GestureControllerProps = {
+  onGesture: (state: 'CHAOS' | 'FORMED') => void;
+  onMove: (speed: number) => void;
+  onStatus: (status: string) => void;
+  debugMode: boolean;
+};
+
+const GestureController = ({ onGesture, onMove, onStatus, debugMode }: GestureControllerProps) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const debugRef = useRef(debugMode);
 
   useEffect(() => {
-    let gestureRecognizer: GestureRecognizer;
-    let requestRef: number;
+    debugRef.current = debugMode;
+  }, [debugMode]);
+
+  useEffect(() => {
+    let gestureRecognizer: GestureRecognizer | undefined;
+    let requestRef = 0;
+    let stream: MediaStream | undefined;
+    let disposed = false;
+    const video = videoRef.current;
+
+    const releaseResources = () => {
+      cancelAnimationFrame(requestRef);
+      stream?.getTracks().forEach(track => track.stop());
+      stream = undefined;
+      if (video) video.srcObject = null;
+      gestureRecognizer?.close();
+      gestureRecognizer = undefined;
+    };
 
     const setup = async () => {
       onStatus("DOWNLOADING AI...");
       try {
-        const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+        const vision = await FilesetResolver.forVisionTasks("/mediapipe/wasm");
+        if (disposed) return;
         gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
           baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
+            modelAssetPath: "/mediapipe/gesture_recognizer.task",
             delegate: "GPU"
           },
           runningMode: "VIDEO",
           numHands: 1
         });
+        if (disposed) {
+          releaseResources();
+          return;
+        }
         onStatus("REQUESTING CAMERA...");
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            videoRef.current.play();
+        if (navigator.mediaDevices?.getUserMedia) {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          if (disposed) {
+            releaseResources();
+            return;
+          }
+          if (video) {
+            video.srcObject = stream;
+            await video.play();
+            if (disposed) return;
             onStatus("AI READY: SHOW HAND");
             predictWebcam();
           }
         } else {
-            onStatus("ERROR: CAMERA PERMISSION DENIED");
+          throw new Error("CAMERA UNAVAILABLE; USE BUTTONS");
         }
-      } catch (err: any) {
-        onStatus(`ERROR: ${err.message || 'MODEL FAILED'}`);
+      } catch (err: unknown) {
+        releaseResources();
+        if (!disposed) onStatus(`ERROR: ${err instanceof Error ? err.message : 'MODEL FAILED'}`);
       }
     };
 
     const predictWebcam = () => {
-      if (gestureRecognizer && videoRef.current && canvasRef.current) {
+      if (!disposed && gestureRecognizer && videoRef.current && canvasRef.current) {
         if (videoRef.current.videoWidth > 0) {
             const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
             const ctx = canvasRef.current.getContext("2d");
-            if (ctx && debugMode) {
+            if (ctx && debugRef.current) {
                 ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
                 canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
                 if (results.landmarks) for (const landmarks of results.landmarks) {
@@ -474,26 +520,29 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
                         drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
                         drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
                 }
-            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+            } else if (ctx) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
             if (results.gestures.length > 0) {
               const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
               if (score > 0.4) {
                  if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
+                 if (debugRef.current) onStatus(`DETECTED: ${name}`);
               }
               if (results.landmarks.length > 0) {
                 const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
                 onMove(Math.abs(speed) > 0.01 ? speed : 0);
               }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
+            } else { onMove(0); if (debugRef.current) onStatus("AI READY: NO HAND"); }
         }
         requestRef = requestAnimationFrame(predictWebcam);
       }
     };
     setup();
-    return () => cancelAnimationFrame(requestRef);
-  }, [onGesture, onMove, onStatus, debugMode]);
+    return () => {
+      disposed = true;
+      releaseResources();
+    };
+  }, [onGesture, onMove, onStatus]);
 
   return (
     <>
